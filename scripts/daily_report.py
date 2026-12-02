@@ -11,7 +11,8 @@ Usage:
 import os
 import sys
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from collections import defaultdict
 import smtplib
 from email.mime.multipart import MIMEMultipart
@@ -49,18 +50,13 @@ except ImportError:
 SUPABASE_URL = os.environ.get(
     "SUPABASE_URL", "https://ospedluufxgpfvqtznej.supabase.co"
 )
-SUPABASE_KEY = os.environ.get(
-    "SUPABASE_KEY",
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9zcGVkbHV1ZnhncGZ2cXR6bmVqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjU5ODgyMTUsImV4cCI6MjA4MTU2NDIxNX0.1AhtuANYs-eVrQIdW9gqt_KLhBxF4Vm0j6pqtrrJAag",
-)
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 
 # Email Configuration
 SMTP_SERVER = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_EMAIL = os.environ.get("SMTP_EMAIL", "polytechnicresources.dev@gmail.com")
-SMTP_PASSWORD = os.environ.get(
-    "SMTP_PASSWORD", "jppg ytea oqzc lsdn"
-)  # Gmail App Password
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")  # Gmail App Password, from secrets only
 
 # Recipients (comma-separated in a single string)
 REPORT_RECIPIENTS = os.environ.get(
@@ -87,18 +83,29 @@ def get_supabase_client() -> Client:
     return create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
+def format_eastern_timestamp(timestamp):
+    """Display a scan's UTC timestamp in the Eastern calendar time zone."""
+    if not timestamp:
+        return ""
+    try:
+        dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return timestamp
+
+
 def fetch_scans_for_date(supabase: Client, target_date: datetime) -> list:
     """
-    Fetch all scans for a specific date (in EST/Eastern Time).
+    Fetch all scans for a specific Eastern calendar date.
     Supabase stores timestamps in UTC, so we need to convert.
     """
-    # Calculate UTC range for the target EST date
-    # EST is UTC-5, so midnight EST = 5:00 AM UTC
-    start_utc = target_date.replace(hour=5, minute=0, second=0, microsecond=0)
-    end_utc = start_utc + timedelta(days=1)
-
-    start_str = start_utc.strftime("%Y-%m-%dT%H:%M:%S+00:00")
-    end_str = end_utc.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    eastern = ZoneInfo("America/New_York")
+    start_local = target_date.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=eastern)
+    end_local = start_local + timedelta(days=1)
+    start_str = start_local.astimezone(timezone.utc).isoformat(timespec="seconds")
+    end_str = end_local.astimezone(timezone.utc).isoformat(timespec="seconds")
 
     print(f"[INFO] Fetching scans from {start_str} to {end_str}")
 
@@ -820,7 +827,7 @@ def generate_excel_report(
 
     # Headers for raw data
     raw_headers = [
-        "Timestamp (EST)",
+        "Timestamp (Eastern)",
         "Serial Number",
         "Part Number",
         "Operator",
@@ -838,16 +845,8 @@ def generate_excel_report(
 
     # Populate raw data rows
     for row_num, scan in enumerate(scans, 2):
-        # Convert UTC timestamp to EST for display
-        ts = scan.get("created_at", "")
-        if ts:
-            try:
-                dt = datetime.fromisoformat(ts.replace("+00:00", "").replace("Z", ""))
-                ts_display = (dt - timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
-            except:
-                ts_display = ts
-        else:
-            ts_display = ""
+        # Convert UTC timestamp to Eastern time for display
+        ts_display = format_eastern_timestamp(scan.get("created_at", ""))
 
         ws_raw.cell(row=row_num, column=1, value=ts_display).border = border
         ws_raw.cell(
@@ -971,7 +970,7 @@ def generate_excel_report(
 
         # Headers
         op_headers = [
-            "Timestamp (EST)",
+            "Timestamp (Eastern)",
             "Serial Number",
             "Part Number",
             "Station",
@@ -987,18 +986,8 @@ def generate_excel_report(
 
         # Data rows
         for row_num, scan in enumerate(operator_scans, 2):
-            # Convert timestamp to EST
-            ts = scan.get("created_at", "")
-            if ts:
-                try:
-                    dt = datetime.fromisoformat(
-                        ts.replace("+00:00", "").replace("Z", "")
-                    )
-                    ts_display = (dt - timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
-                except:
-                    ts_display = ts
-            else:
-                ts_display = ""
+            # Convert UTC timestamp to Eastern time
+            ts_display = format_eastern_timestamp(scan.get("created_at", ""))
 
             ws_op.cell(row=row_num, column=1, value=ts_display).border = border
             ws_op.cell(
@@ -1266,18 +1255,8 @@ def backup_to_google_sheets(scans: list, report_date: datetime):
         rows_to_append = []
 
         for scan in scans:
-            # Convert UTC timestamp to EST for display
-            ts = scan.get("created_at", "")
-            if ts:
-                try:
-                    dt = datetime.fromisoformat(
-                        ts.replace("+00:00", "").replace("Z", "")
-                    )
-                    ts_display = (dt - timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
-                except:
-                    ts_display = ts
-            else:
-                ts_display = ""
+            # Convert UTC timestamp to Eastern time for display
+            ts_display = format_eastern_timestamp(scan.get("created_at", ""))
 
             # Apply part number transformations
             gsheet_part = scan.get("part_id", "")
@@ -1439,22 +1418,15 @@ def main():
         print()
         print("Time Zone Info:")
         print("  - EST (US Eastern) = UTC-5")
-        print("  - During Standard Time: UTC-4")
+        print("  - During Standard Time: UTC-5")
         print("  - During Daylight Saving Time: UTC-4")
         print()
         print("Date Query Logic:")
         print("  - When 'yesterday' is specified:")
         print("    1. Parses date as YYYY-MM-DD")
         print("    2. Sets time to 00:00:00 (midnight)")
-        print("    3. Converts to EST using: timedelta(hours=-5)")
-        print("    4. Queries UTC range: (date 00:00:00 to next day 00:00:00)")
-        print("       This equals: (date 00:00:00 to next day 05:00:00 EST)")
-        print("       So you get full 24 hours of that date (00:00:00 to 23:59:59 EST)")
-        print()
-        print("Note: This -5 hour adjustment works if your system is in EST.")
-        print(
-            "      If your system is in a different time zone, scans may be misaligned."
-        )
+        print("    3. Converts consecutive America/New_York midnights separately to UTC")
+        print("    4. Queries the half-open UTC range (23, 24, or 25 hours)")
         sys.exit(0)
 
     if args.date:
@@ -1466,7 +1438,7 @@ def main():
             print(f"[ERROR] Invalid date format: {args.date}. Use YYYY-MM-DD")
             sys.exit(1)
     else:
-        target_date = datetime.now() - timedelta(days=1)
+        target_date = datetime.now(ZoneInfo("America/New_York")) - timedelta(days=1)
 
     print(f"[INFO] Generating Build Report for {target_date.strftime('%Y-%m-%d')}")
     print(f"   Test mode: {test_mode}")
@@ -1497,8 +1469,9 @@ def main():
         print(f"   QB Import: {qb_import_path}")
         print(f"   Would send to: {REPORT_RECIPIENTS}")
 
-    # Backup to Google Sheets (always, including test mode)
-    backup_to_google_sheets(scans, target_date)
+    # Test mode generates local files only; never write to Google Sheets.
+    if not test_mode:
+        backup_to_google_sheets(scans, target_date)
 
     # Cleanup (unless test mode)
     if not test_mode:
