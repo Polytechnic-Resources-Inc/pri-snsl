@@ -51,11 +51,21 @@ jobs:
           PIECES_PER_BOX: '100'
           GSHEET_CREDENTIALS_JSON: ${{ secrets.GSHEET_CREDENTIALS_JSON }}
           GSHEET_SPREADSHEET_ID: ${{ secrets.GSHEET_SPREADSHEET_ID }}
+          REPORT_DATE: ${{ github.event.inputs.report_date }}
+          TEST_MODE: ${{ github.event.inputs.test_mode }}
         run: |
-          if [ "${{ github.event.inputs.test_mode }}" = "true" ]; then
-            python scripts/daily_report.py --test
-          elif [ -n "${{ github.event.inputs.report_date }}" ]; then
-            python scripts/daily_report.py "${{ github.event.inputs.report_date }}"
+          if [ -n "$REPORT_DATE" ] && [[ ! "$REPORT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "Invalid report date format" >&2
+            exit 1
+          fi
+          if [ "$TEST_MODE" = "true" ]; then
+            if [ -n "$REPORT_DATE" ]; then
+              python scripts/daily_report.py "$REPORT_DATE" --test
+            else
+              python scripts/daily_report.py --test
+            fi
+          elif [ -n "$REPORT_DATE" ]; then
+            python scripts/daily_report.py "$REPORT_DATE"
           else
             python scripts/daily_report.py
           fi
