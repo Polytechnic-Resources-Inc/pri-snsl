@@ -217,6 +217,24 @@ class TestUpload(unittest.TestCase):
         self.assertEqual(meta["id"], "file123")
         self.assertEqual(drive.put_calls[0][0], alt_url)
 
+    def test_upload_accepts_opaque_google_session_query_params(self):
+        valid_urls = (
+            (
+                "https://www.googleapis.com/upload/drive/v3/files"
+                "?uploadType=resumable&supportsAllDrives=true&fields=id,name"
+                "&upload_id=AFy3sg0eeh09_fake_session&session_crd=AHSoBRWX_opaque_token"
+            ),
+            (
+                "https://www.googleapis.com/resumable/upload/drive/v3/files"
+                "?uploadType=resumable&upload_id=AFy3sg0eeh09_fake_session&session_crd=AHSoBRWX_opaque_token"
+            ),
+        )
+        for session_url in valid_urls:
+            drive = FakeDrive(init_response=FakeResponse(status=200, headers={"Location": session_url}))
+            meta = data_export.upload_to_drive(drive, self._zip(), "export.zip", "folderX")
+            self.assertEqual(meta["id"], "file123")
+            self.assertEqual(drive.put_calls[0][0], session_url)
+
     def test_upload_rejects_missing_location_header(self):
         drive = FakeDrive(init_response=FakeResponse(status=200, headers={}))
         with self.assertRaises(data_export.ExportError):
@@ -224,26 +242,33 @@ class TestUpload(unittest.TestCase):
         self.assertEqual(drive.put_calls, [])
 
     def test_upload_rejects_untrusted_location_url(self):
-        bad_urls = (
-            "https://evil.example/upload",
-            "http://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=1",
-            "https://storage.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=1",
-            "https://user:pass@www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=1",
-            "https://www.googleapis.com:8443/upload/drive/v3/files?uploadType=resumable&upload_id=1",
-            "https://www.googleapis.com/other/endpoint?uploadType=resumable&upload_id=1",
-            "https://www.googleapis.com/upload/drive/v3/files.evil?uploadType=resumable&upload_id=1",
-            "https://www.googleapis.com/upload/drive/v3/files/../other?uploadType=resumable&upload_id=1",
-            "https://www.googleapis.com/upload/drive/v3/files;p=1?uploadType=resumable&upload_id=1",
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=1#frag",
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=",
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=media&upload_id=1",
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=1&evil=1",
+        bad_cases = (
+            ("https://evil.example/upload", "(host)"),
+            ("http://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=TOK1", "(scheme)"),
+            ("https://storage.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=TOK1", "(host)"),
+            ("https://user:pass@www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=TOK1", "(host)"),
+            ("https://www.googleapis.com:8443/upload/drive/v3/files?uploadType=resumable&upload_id=TOK1", "(host)"),
+            ("https://www.googleapis.com/other/endpoint?uploadType=resumable&upload_id=TOK1", "(path)"),
+            ("https://www.googleapis.com/upload/drive/v3/files.evil?uploadType=resumable&upload_id=TOK1", "(path)"),
+            ("https://www.googleapis.com/upload/drive/v3/files/../other?uploadType=resumable&upload_id=TOK1", "(path)"),
+            ("https://www.googleapis.com/upload/drive/v3/files;p=1?uploadType=resumable&upload_id=TOK1", "(path)"),
+            ("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=TOK1#frag", "(fragment)"),
+            ("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable", "(upload_id)"),
+            ("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=", "(upload_id)"),
+            ("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=TOK1&upload_id=TOK2", "(upload_id)"),
+            ("https://www.googleapis.com/upload/drive/v3/files?uploadType=media&upload_id=TOK1", "(uploadType)"),
+            ("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=TOK1&=1", "(query)"),
+            ("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=TOK1&barekey", "(query)"),
+            ("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=TOK1\x00", "valid Location header"),
         )
-        for bad_url in bad_urls:
+        for bad_url, expected_reason in bad_cases:
             drive = FakeDrive(init_response=FakeResponse(status=200, headers={"Location": bad_url}))
-            with self.assertRaises(data_export.ExportError):
+            with self.assertRaises(data_export.ExportError) as ctx:
                 data_export.upload_to_drive(drive, self._zip(), "export.zip", "folderX")
+            msg = str(ctx.exception)
+            self.assertIn(expected_reason, msg)
+            for secret_marker in ("evil.example", "user:pass", "TOK1", "TOK2", "#frag", "barekey"):
+                self.assertNotIn(secret_marker, msg)
             self.assertEqual(drive.put_calls, [])
 
     def test_upload_rejects_malformed_put_and_readback_responses(self):
