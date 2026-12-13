@@ -29,10 +29,11 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import zipfile
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 # table -> primary key column (from pg_constraint, 2026-12-02)
 TABLES = {
@@ -50,6 +51,36 @@ PAGE_SIZE = 1000
 TIMEOUT = 60
 DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 DRIVE_FILES = "https://www.googleapis.com/drive/v3/files"
+ALLOWED_UPLOAD_HOSTS = frozenset({"www.googleapis.com", "upload.googleapis.com"})
+ALLOWED_UPLOAD_QUERY_PARAMS = frozenset({
+    "alt",
+    "fields",
+    "prettyPrint",
+    "supportsAllDrives",
+    "uploadType",
+    "upload_id",
+    "upload_protocol",
+})
+FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
+SAFE_DRIVE_REASONS = frozenset({
+    "authError",
+    "backendError",
+    "badRequest",
+    "dailyLimitExceeded",
+    "domainPolicy",
+    "fileSizeLimitExceeded",
+    "forbidden",
+    "insufficientFilePermissions",
+    "insufficientPermissions",
+    "internalError",
+    "invalid",
+    "invalidCredentials",
+    "notFound",
+    "rateLimitExceeded",
+    "storageQuotaExceeded",
+    "teamDriveFileLimitExceeded",
+    "userRateLimitExceeded",
+})
 
 
 class ExportError(Exception):
@@ -167,25 +198,140 @@ def drive_session(credentials_b64):
     return AuthorizedSession(creds)
 
 
+def _header_get(headers, name):
+    target = name.lower()
+    for k, v in (headers or {}).items():
+        if k.lower() == target:
+            return v
+    return None
+
+
+def _validate_upload_location(upload_url):
+    if not upload_url or any(ch.isspace() for ch in upload_url):
+        raise ExportError("Drive resumable upload did not return a valid Location header")
+    parsed = urlparse(upload_url)
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.netloc.lower() not in ALLOWED_UPLOAD_HOSTS
+        or parsed.path != "/upload/drive/v3/files"
+        or parsed.params
+        or parsed.fragment
+    ):
+        raise ExportError("Drive resumable upload returned an unexpected Location URL")
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    upload_ids = query.get("upload_id", [])
+    if (
+        not set(query).issubset(ALLOWED_UPLOAD_QUERY_PARAMS)
+        or len(upload_ids) != 1
+        or not upload_ids[0]
+        or ("uploadType" in query and query["uploadType"] != ["resumable"])
+    ):
+        raise ExportError("Drive resumable upload returned an unexpected Location URL")
+    return upload_url
+
+
+def _clean_folder_id(folder_id):
+    cleaned = (folder_id or "").strip()
+    if not cleaned:
+        raise ExportError("BACKUP_DRIVE_FOLDER_ID is empty")
+    if not FOLDER_ID_RE.fullmatch(cleaned):
+        raise ExportError("BACKUP_DRIVE_FOLDER_ID must be a bare Drive folder ID")
+    return cleaned
+
+
+def _parse_drive_size(raw_size):
+    if isinstance(raw_size, bool):
+        raise ExportError("Drive read-back returned invalid file size")
+    if isinstance(raw_size, int):
+        if raw_size < 0:
+            raise ExportError("Drive read-back returned invalid file size")
+        return raw_size
+    if isinstance(raw_size, str) and raw_size.isascii() and raw_size.isdigit():
+        return int(raw_size)
+    raise ExportError("Drive read-back returned invalid file size")
+
+
+def _raise_for_drive_status(resp, step):
+    if resp.status_code < 400:
+        return
+    reason = ""
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            errors = err.get("errors")
+            if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                candidate = errors[0].get("reason")
+                if isinstance(candidate, str) and candidate in SAFE_DRIVE_REASONS:
+                    reason = candidate
+    detail = f"HTTP {resp.status_code}"
+    if reason:
+        detail += f", reason={reason}"
+    raise ExportError(f"Drive {step} failed ({detail})")
+
+
 def upload_to_drive(session, data, filename, folder_id):
-    """Upload zip bytes, read the file back, and verify MD5 and size."""
-    boundary = "pri-snsl-export-boundary"
-    metadata = json.dumps({"name": filename, "parents": [folder_id], "mimeType": "application/zip"})
-    body = (
-        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n"
-        f"--{boundary}\r\nContent-Type: application/zip\r\n\r\n"
-    ).encode("utf-8") + data + f"\r\n--{boundary}--\r\n".encode("utf-8")
-    resp = session.post(
-        f"{DRIVE_UPLOAD}?uploadType=multipart&supportsAllDrives=true&fields=id,name",
-        data=body, headers={"Content-Type": f"multipart/related; boundary={boundary}"}, timeout=120,
+    """Upload zip bytes via resumable upload, read back, and verify MD5 and size."""
+    folder_id = _clean_folder_id(folder_id)
+    metadata = json.dumps({"name": filename, "parents": [folder_id], "mimeType": "application/zip"}).encode("utf-8")
+    init_resp = session.post(
+        f"{DRIVE_UPLOAD}?uploadType=resumable&supportsAllDrives=true&fields=id,name",
+        data=metadata,
+        headers={
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": "application/zip",
+            "X-Upload-Content-Length": str(len(data)),
+        },
+        timeout=TIMEOUT,
     )
-    resp.raise_for_status()
-    file_id = resp.json()["id"]
-    check = session.get(f"{DRIVE_FILES}/{file_id}",
-                        params={"fields": "id,size,md5Checksum", "supportsAllDrives": "true"}, timeout=TIMEOUT)
-    check.raise_for_status()
-    meta = check.json()
-    if meta.get("md5Checksum") != hashlib.md5(data).hexdigest() or int(meta.get("size", -1)) != len(data):
+    _raise_for_drive_status(init_resp, "upload init")
+    if not (200 <= init_resp.status_code < 300):
+        raise ExportError(f"Drive upload init returned unexpected HTTP {init_resp.status_code}")
+    upload_url = _validate_upload_location(_header_get(init_resp.headers, "Location"))
+
+    put_resp = session.put(
+        upload_url,
+        data=data,
+        headers={
+            "Content-Type": "application/zip",
+            "Content-Length": str(len(data)),
+        },
+        timeout=180,
+    )
+    _raise_for_drive_status(put_resp, "upload")
+    if put_resp.status_code not in (200, 201):
+        raise ExportError(f"Drive resumable upload returned unexpected HTTP {put_resp.status_code}")
+    try:
+        uploaded = put_resp.json()
+    except ValueError:
+        raise ExportError("Drive resumable upload returned invalid JSON")
+    if not isinstance(uploaded, dict):
+        raise ExportError("Drive resumable upload response missing file id")
+    file_id = uploaded.get("id")
+    if not isinstance(file_id, str) or not FOLDER_ID_RE.fullmatch(file_id):
+        raise ExportError("Drive resumable upload response returned invalid file id")
+
+    check = session.get(
+        f"{DRIVE_FILES}/{file_id}",
+        params={"fields": "id,size,md5Checksum", "supportsAllDrives": "true"},
+        timeout=TIMEOUT,
+    )
+    _raise_for_drive_status(check, "read-back")
+    if not (200 <= check.status_code < 300):
+        raise ExportError(f"Drive read-back returned unexpected HTTP {check.status_code}")
+    try:
+        meta = check.json()
+    except ValueError:
+        raise ExportError("Drive read-back returned invalid JSON")
+    if not isinstance(meta, dict):
+        raise ExportError("Drive read-back returned unexpected response")
+    remote_size = _parse_drive_size(meta.get("size"))
+    if meta.get("id") != file_id or meta.get("md5Checksum") != hashlib.md5(data).hexdigest() or remote_size != len(data):
         raise ExportError("Drive read-back does not match the uploaded file")
     return meta
 
@@ -195,16 +341,22 @@ def main(argv=None):
     parser.add_argument("--local-dir", help="write the zip here and skip the Drive upload")
     args = parser.parse_args(argv)
 
-    url = os.environ.get("SUPABASE_URL", "")
-    key = os.environ.get("SUPABASE_KEY", "")
-    folder = os.environ.get("BACKUP_DRIVE_FOLDER_ID", "")
-    creds = os.environ.get("GSHEET_CREDENTIALS_JSON", "")
+    url = os.environ.get("SUPABASE_URL", "").strip()
+    key = os.environ.get("SUPABASE_KEY", "").strip()
+    folder = os.environ.get("BACKUP_DRIVE_FOLDER_ID", "").strip()
+    creds = os.environ.get("GSHEET_CREDENTIALS_JSON", "").strip()
     missing = [n for n, v in (("SUPABASE_URL", url), ("SUPABASE_KEY", key)) if not v]
     if not args.local_dir:
         missing += [n for n, v in (("BACKUP_DRIVE_FOLDER_ID", folder), ("GSHEET_CREDENTIALS_JSON", creds)) if not v]
     if missing:
         print(f"[ERROR] Missing configuration: {', '.join(missing)}", file=sys.stderr)
         return 2
+    if not args.local_dir:
+        try:
+            folder = _clean_folder_id(folder)
+        except ExportError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
 
     started = datetime.now(timezone.utc)
     stamp = started.strftime("%Y-%m-%dT%H%MZ")
@@ -229,14 +381,17 @@ def main(argv=None):
                 fh.write(data)
             print(f"[OK] written locally ({args.local_dir})")
         else:
-            meta = upload_to_drive(drive_session(creds), data, filename, folder)
-            print(f"[OK] uploaded to Drive and verified (file id {meta['id']})")
+            upload_to_drive(drive_session(creds), data, filename, folder)
+            print("[OK] uploaded to Drive and verified")
         if not counts_ok(manifest):
             print("[WARN] row count changed during export; see manifest.json (job marked failed)", file=sys.stderr)
             return 1
         return 0
+    except ExportError as exc:
+        print(f"[ERROR] export failed: {exc}", file=sys.stderr)
+        return 1
     except Exception as exc:  # report type only; messages may echo URLs or data
-        print(f"[ERROR] export failed: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr)
+        print(f"[ERROR] export failed: {type(exc).__name__}", file=sys.stderr)
         return 1
 
 
