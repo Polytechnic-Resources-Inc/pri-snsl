@@ -52,15 +52,7 @@ TIMEOUT = 60
 DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 DRIVE_FILES = "https://www.googleapis.com/drive/v3/files"
 ALLOWED_UPLOAD_HOSTS = frozenset({"www.googleapis.com", "upload.googleapis.com"})
-ALLOWED_UPLOAD_QUERY_PARAMS = frozenset({
-    "alt",
-    "fields",
-    "prettyPrint",
-    "supportsAllDrives",
-    "uploadType",
-    "upload_id",
-    "upload_protocol",
-})
+ALLOWED_UPLOAD_PATHS = frozenset({"/upload/drive/v3/files", "/resumable/upload/drive/v3/files"})
 FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
 SAFE_DRIVE_REASONS = frozenset({
     "authError",
@@ -207,28 +199,38 @@ def _header_get(headers, name):
 
 
 def _validate_upload_location(upload_url):
-    if not upload_url or any(ch.isspace() for ch in upload_url):
+    if (
+        not isinstance(upload_url, str)
+        or not upload_url
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in upload_url)
+    ):
         raise ExportError("Drive resumable upload did not return a valid Location header")
     parsed = urlparse(upload_url)
+    if parsed.scheme != "https":
+        raise ExportError("Drive resumable upload returned an unexpected Location URL (scheme)")
     if (
-        parsed.scheme != "https"
-        or parsed.username is not None
+        parsed.username is not None
         or parsed.password is not None
         or parsed.netloc.lower() not in ALLOWED_UPLOAD_HOSTS
-        or parsed.path != "/upload/drive/v3/files"
-        or parsed.params
-        or parsed.fragment
     ):
-        raise ExportError("Drive resumable upload returned an unexpected Location URL")
-    query = parse_qs(parsed.query, keep_blank_values=True)
+        raise ExportError("Drive resumable upload returned an unexpected Location URL (host)")
+    if parsed.path not in ALLOWED_UPLOAD_PATHS or parsed.params:
+        raise ExportError("Drive resumable upload returned an unexpected Location URL (path)")
+    if parsed.fragment:
+        raise ExportError("Drive resumable upload returned an unexpected Location URL (fragment)")
+    if not parsed.query:
+        raise ExportError("Drive resumable upload returned an unexpected Location URL (upload_id)")
+    try:
+        query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        raise ExportError("Drive resumable upload returned an unexpected Location URL (query)")
+    if "" in query:
+        raise ExportError("Drive resumable upload returned an unexpected Location URL (query)")
     upload_ids = query.get("upload_id", [])
-    if (
-        not set(query).issubset(ALLOWED_UPLOAD_QUERY_PARAMS)
-        or len(upload_ids) != 1
-        or not upload_ids[0]
-        or ("uploadType" in query and query["uploadType"] != ["resumable"])
-    ):
-        raise ExportError("Drive resumable upload returned an unexpected Location URL")
+    if len(upload_ids) != 1 or not upload_ids[0]:
+        raise ExportError("Drive resumable upload returned an unexpected Location URL (upload_id)")
+    if "uploadType" in query and query["uploadType"] != ["resumable"]:
+        raise ExportError("Drive resumable upload returned an unexpected Location URL (uploadType)")
     return upload_url
 
 
