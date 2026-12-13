@@ -1,0 +1,45 @@
+name: Nightly Data Export
+
+# Off-Supabase copy of every SNSL table. The Supabase project is on the Free
+# plan, which has no project backups. Read-only on Supabase; uploads one
+# checksummed zip per run to a Google Shared Drive folder and verifies it.
+# The repository is public: never upload artifacts or print row data here.
+
+on:
+  schedule:
+    # 08:30 UTC = 03:30 EST / 04:30 EDT, clear of the daily report
+    - cron: '30 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: data-export
+  cancel-in-progress: false
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r scripts/requirements.txt
+
+      - name: Export tables and upload to Drive
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          GSHEET_CREDENTIALS_JSON: ${{ secrets.GSHEET_CREDENTIALS_JSON }}
+          BACKUP_DRIVE_FOLDER_ID: ${{ secrets.BACKUP_DRIVE_FOLDER_ID }}
+        run: python scripts/data_export.py
