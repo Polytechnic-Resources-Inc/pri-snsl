@@ -2,6 +2,7 @@
 // ===== SeeScan Supa1.0.1 - Supabase Migration =====
 // Supa1.0.1: Replaced Flask/Google Sheets backend with Supabase.
 //         Ported Python parsing logic (MGC, R756, etc.) to client-side JavaScript (`app.js`).
+// v8.8.15: Preserve HIBC serial digits and reject malformed FIL7958 and 536723-001 scans
 // v8.8.14: Usual averages up to five prior scan-days; cache bump only, no scanner change
 // v8.8.12: Keep 6-digit 757WM serials; idle-only tablet auto-update
 // v8.8.11: Parse MGC756NWS / MGC756NW GS1 serials to 536756-NWS / 536756-NW
@@ -145,7 +146,10 @@ const BARCODE_VALIDATION = {
         '100756E2': 6, '100757E2': 6, '100758E2': 6,  // 756E/757E/758E + 6 digits
         '100759E2': 7,  // 759E + 7 digits
         '757E2': 6,     // Fix: 757E2 has 6 trailing chars after last letter (v8.8.3)
-        '757WM': 6      // R757WM + 6 digits; omitted check char was dropping the last serial digit
+        '757WM': 6,     // R757WM + 6 digits; omitted check char was dropping the last serial digit
+        'FIL9000': 9,   // FIL9000 + 5 digits; same dropped-last-digit defect as 757WM
+        '790E2': 6,     // R790E + 6 digits; same dropped-last-digit defect as 757WM
+        '759E2': 6      // R759E + 6 digits; same dropped-last-digit defect as 757WM
     },
     SUSPICIOUS_CHARS: /[*#@!~`^&()={}|[\]<>;:'"]/
 };
@@ -406,9 +410,10 @@ const PRODUCT_SERIAL_RULES = {
         description: 'Extract full FIL5050EL + 5 digits (1 record), ignore trailing check digits/padding'
     },
     'FIL7958': {
-        pattern: /^(\FIL\d{9}).*$/,
+        pattern: /^(FIL7958\d{5})[A-Z0-9.$\/+%-]?$/,
         extractGroup: 1,
-        description: 'Extract full FIL + 9 digits (793 records), ignore trailing check digits/padding'
+        strict: true,
+        description: 'FIL7958 + exactly 5 serial digits, optional single HIBC check char (alnum or -.$/+%); reject anything malformed/short/overlong/non-matching instead of guessing'
     },
     'FIL9000': {
         pattern: /^(\FIL\d{9}).*$/,
@@ -1548,11 +1553,23 @@ function applyProductSpecificSerialExtraction(partCode, serial) {
     const rule = PRODUCT_SERIAL_RULES[partCode];
     if (!rule) return serial;
 
-    const match = serial.match(rule.pattern);
+    // Strict rules (e.g. FIL7958) match against a trimmed copy so a stray edge
+    // space the scanner gun injects before/after the check-char slot doesn't
+    // fail an otherwise-correct scan. Non-strict rules are unaffected.
+    const matchInput = rule.strict ? String(serial).trim() : serial;
+    const match = matchInput.match(rule.pattern);
     if (match && match[rule.extractGroup]) {
         const extracted = match[rule.extractGroup];
         console.log(`📋 Product Rule Applied: ${partCode} → "${serial}" → "${extracted}"`);
         return extracted;
+    }
+
+    // Strict rules (e.g. FIL7958) have a confirmed fixed wire format. Reject a
+    // non-matching scan instead of guessing/falling back to the raw serial —
+    // the caller routes this to the existing rescan error path before enqueue.
+    if (rule.strict) {
+        console.log(`❌ Product Rule Rejected: ${partCode} → "${serial}" does not match required format`);
+        return null;
     }
 
     return serial;
@@ -1563,6 +1580,12 @@ function validateParsedScan(partCode, serial) {
         return {
             valid: false,
             reason: 'Incomplete PUL9000K serial — rescan the full label'
+        };
+    }
+    if (partCode === 'FIL7958' && !/^FIL7958\d{5}$/.test(serial || '')) {
+        return {
+            valid: false,
+            reason: 'Incomplete FIL7958 serial — rescan the full label'
         };
     }
     return { valid: true };
@@ -1587,6 +1610,28 @@ function normalizeMgc756Family(part, serial) {
     return { part, serial };
 }
 
+/**
+ * Confirmed GS1-128 shape for the MGCK2 / MGCK2S family. Both serial shapes
+ * map to the single mapped part 536723-001 — there is no separate 001S part.
+ * Anchored on the FULL post-GTIN remainder (before any generic date-AI
+ * slicing): an optional standard date AI (11/13/17 + 6 digits), then the
+ * mandatory AI 21, then MGCK2 + 5-6 digits or MGCK2S + 6 digits, end of
+ * string. Checking the full remainder up front (instead of slicing off a
+ * presumed date first) is what catches garbage digits sitting in front of
+ * MGCK2S with no AI 21 marker at all.
+ */
+const MGCK2_GS1_SHAPE = /^(?:(?:11|13|17)\d{6})?21(MGCK2(?:S\d{6}|\d{5,6}))$/;
+
+/**
+ * Enforced only when the GTIN prefix is already mapped to 536723-001 (see
+ * caller). Returns the serial on an exact shape match, or null to block —
+ * never guess a serial for this mapped part from a malformed remainder.
+ */
+function extractMgck2Gs1Serial(remainder) {
+    const m = remainder.match(MGCK2_GS1_SHAPE);
+    return m ? m[1] : null;
+}
+
 function parsePN_SN(s) {
     const raw = String(s).toUpperCase().trim();
 
@@ -1597,13 +1642,25 @@ function parsePN_SN(s) {
         let remainder = raw.substring(16);
         let serial = '';
 
-        if (remainder.startsWith('11') || remainder.startsWith('17') || remainder.startsWith('13')) {
-            remainder = remainder.substring(8);
-        }
-        if (remainder.startsWith('21')) {
-            serial = remainder.substring(2);
+        if (part === '536723-001') {
+            // MGCK2 / MGCK2S family: both shapes map to this one mapped part —
+            // never override it. Checked on the FULL remainder, before the
+            // generic date-AI slicing below, so garbage digits sitting in
+            // front of a missing/misplaced AI 21 can't slip through.
+            const mgck2Serial = extractMgck2Gs1Serial(remainder);
+            if (mgck2Serial === null) {
+                return { part: 'UNKNOWN', serial: '', blockedReason: 'Invalid 536723-001 barcode — rescan the full label' };
+            }
+            serial = mgck2Serial;
         } else {
-            serial = remainder;
+            if (remainder.startsWith('11') || remainder.startsWith('17') || remainder.startsWith('13')) {
+                remainder = remainder.substring(8);
+            }
+            if (remainder.startsWith('21')) {
+                serial = remainder.substring(2);
+            } else {
+                serial = remainder;
+            }
         }
 
         if (!part && serial) {
@@ -1652,7 +1709,14 @@ function parsePN_SN(s) {
         //   1. Last char is a LETTER or SPECIAL CHAR (unambiguous check digit), OR
         //   2. Last char is DIGIT AND there are >maxTrailing chars after the last letter (part-specific)
         // Parts like 100759E2 (759E+7 digits) use maxTrailing=7 so we don't strip the final serial digit
-        if (sNum.length > 1) {
+        //
+        // Parts with a strict PRODUCT_SERIAL_RULES entry (confirmed fixed format, e.g.
+        // FIL7958) skip this heuristic entirely: an overlong/short/malformed serial
+        // must be rejected, not silently truncated down to something that happens to
+        // match length-wise. The strict regex itself already allows one optional
+        // trailing check char, so the full unstripped sNum is passed through as-is.
+        const strictRuleForStrip = PRODUCT_SERIAL_RULES[partForStrip];
+        if (!(strictRuleForStrip && strictRuleForStrip.strict) && sNum.length > 1) {
             const lastChar = sNum.charAt(sNum.length - 1);
             const isLetter = /^[A-Z]$/i.test(lastChar);
             const isSpecialChar = /^[\-\.\$\/\+\%]$/.test(lastChar);
@@ -1685,6 +1749,11 @@ function parsePN_SN(s) {
         // Apply product-specific serial extraction rules (v8.6.6)
         // This handles cases like PUL9000K where we need to extract exactly N digits after prefix
         const extractedSerial = applyProductSpecificSerialExtraction(p, sNum);
+        if (extractedSerial === null) {
+            // Strict product rule rejected a malformed/short/overlong/non-matching
+            // serial. Block now instead of letting fallback/cleanup guess one.
+            return { part: 'UNKNOWN', serial: '', blockedReason: `Incomplete ${p} serial — rescan the full label` };
+        }
 
         return sectionResult(p, extractedSerial);
     }
@@ -1694,6 +1763,44 @@ function parsePN_SN(s) {
 
 function sectionResult(part, serial) {
     return part ? { part, serial } : { part: 'UNKNOWN', serial };
+}
+
+/**
+ * Resolves a raw scan to a {part, serial} result or a {blockedReason}, running
+ * parsePN_SN then the same fallback / truncated-GS1-recovery / 536756-family
+ * normalization chain the scan Enter handler needs. This is the exact
+ * function the real handler calls (not a mirrored copy in tests): a
+ * confirmed-format rule's blockedReason short-circuits here, before
+ * fallback/cleanup ever gets a chance to guess a part or serial for an
+ * already-rejected scan.
+ */
+function resolveScannedPart(raw) {
+    let parsed = parsePN_SN(raw);
+    if (parsed.blockedReason) {
+        return { blockedReason: parsed.blockedReason };
+    }
+
+    if (!parsed.part || parsed.part === 'UNKNOWN' || !parsed.serial) {
+        const candidateSerial = parsed.serial || cleanSerialNumber(raw);
+        const extractedPart = extractPartFromSerial(candidateSerial);
+        if (extractedPart) {
+            parsed.part = extractedPart;
+            parsed.serial = candidateSerial;
+        } else {
+            parsed.serial = candidateSerial;
+        }
+    }
+
+    if (!parsed.part || parsed.part === 'UNKNOWN') {
+        const recovered = recoverTruncatedGs1(raw, PART_NUMBER_MAP);
+        if (recovered) {
+            parsed.part = recovered.part;
+            parsed.serial = recovered.serial;
+        }
+    }
+
+    const family = normalizeMgc756Family(parsed.part, parsed.serial);
+    return { part: family.part, serial: family.serial };
 }
 
 // History and Status helpers
@@ -2150,39 +2257,22 @@ scanInput.addEventListener('keydown', async (ev) => {
     console.log('✅ Validation passed'); // Debug: validation OK
     // ===== END VALIDATION GATE =====
 
-    // 1. Try GS1 / HIBC Parsing
-    let parsed = parsePN_SN(raw);
-    console.log('📋 Parsed result:', parsed); // Debug: log parsed result
+    // 1. Parse (GS1 / HIBC) with fallback / truncated-GS1 recovery / family
+    // normalization. A confirmed-format rule's blockedReason (e.g. malformed
+    // MGCK2 GS1, incomplete PUL9000K) must short-circuit here — never let
+    // fallback/cleanup below guess a part or serial for an already-rejected scan.
+    const resolved = resolveScannedPart(raw);
+    console.log('📋 Resolved result:', resolved); // Debug: log resolved result
 
-    // 2. Fallback / Custom Logic Parsing
-    // If no part detected or empty serial, try to treat raw as the serial and extract part
-    if (!parsed.part || parsed.part === 'UNKNOWN' || !parsed.serial) {
-        // If GS1/HIBC didn't give us a clear serial, use the raw input as the potential serial
-        const candidateSerial = parsed.serial || cleanSerialNumber(raw);
-
-        // Try to extract part from this candidate serial (MGC, R756, etc.)
-        const extractedPart = extractPartFromSerial(candidateSerial);
-
-        if (extractedPart) {
-            parsed.part = extractedPart;
-            parsed.serial = candidateSerial;
-        } else {
-            parsed.serial = candidateSerial;
-        }
+    if (resolved.blockedReason) {
+        console.log('❌ Parse blocked:', resolved.blockedReason, raw);
+        showValidationError(resolved.blockedReason, raw);
+        scanInput.value = '';  // Clear for immediate rescan
+        scanInput.focus();
+        return;
     }
 
-    if (!parsed.part || parsed.part === 'UNKNOWN') {
-        const recovered = recoverTruncatedGs1(raw, PART_NUMBER_MAP);
-        if (recovered) {
-            console.log('🔧 Recovered truncated GS1:', recovered);
-            parsed.part = recovered.part;
-            parsed.serial = recovered.serial;
-        }
-    }
-
-    const family = normalizeMgc756Family(parsed.part, parsed.serial);
-    parsed.part = family.part;
-    parsed.serial = family.serial;
+    const parsed = { part: resolved.part, serial: resolved.serial };
 
     // Final Clean
     const cleanedSerial = cleanSerialNumber(parsed.serial); // Apply final robust cleaning
