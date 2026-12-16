@@ -4,7 +4,7 @@
 
 This document describes the current barcode validation and parsing behavior used by the scanner runtime. The active runtime source is `app.js`. Product rule reference data is also present in `product_rules_master_truth.js`, but the browser behavior depends on what is loaded by the deployed app.
 
-Current app release version: `v8.8.14`.
+Current app release version: `v8.8.15`.
 
 ## Purpose
 
@@ -79,6 +79,8 @@ For GS1-128 scans:
 7. MGC `536756` labels share GS1 prefix `0100810016251156`. Serial `MGC756NWS*` becomes part `536756-NWS` / serial `756NWS*`. Serial `MGC756NW*` (no S) becomes part `536756-NW` / serial `756NW*`. This overrides a GTIN map hit. Bare `756NW*` serials stay `100756NW`.
 8. If no part is found after fallback, the part is `UNKNOWN`.
 
+For mapped `536723-001` GS1 labels, the optional date field must be a date AI plus six digits. Require `21` immediately before `MGCK2` plus five or six digits, or `MGCK2S` plus six digits. Both formats keep the mapped part. Reject extra prefixes and incomplete serials before fallback or queueing.
+
 ## HIBC Behavior
 
 For HIBC scans:
@@ -114,6 +116,9 @@ Part-specific digit thresholds:
 | `100759E2` | 7 |
 | `757E2` | 6 |
 | `757WM` | 6 |
+| `790E2`, `759E2` | 6 |
+| `FIL9000` | 9 |
+| `FIL7958` | Fixed format instead of threshold: `FIL7958` plus five digits and at most one HIBC check character. A trimmed space leaves all five digits intact. |
 | Other parts | 5 |
 
 The `757E2` and `757WM` keys are required because some HIBC `446` labels resolve to those codes before a `100` prefix is applied. `757WM` serials are `R757WM` + 6 digits. If the gun omits the check character, a threshold of 5 deletes the last serial digit.
